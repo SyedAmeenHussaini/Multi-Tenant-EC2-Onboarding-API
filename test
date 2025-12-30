@@ -1,0 +1,143 @@
+name: Deploy to Lambda (Staging)
+
+on:
+  push:
+    branches:
+      - feature/*   # ✅ runs only for feature branches
+      - master      # still keeps master if neededd
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: master
+
+    concurrency:
+      group: ${{ github.ref }}
+      cancel-in-progress: true
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.10'
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION }}
+
+    # ⬇️ Set dynamic Lambda function name and tenant env path
+    - name: Set Function Name & Tenant Config
+      run: |
+        BRANCH_NAME=${GITHUB_REF#refs/heads/}
+        SAFE_BRANCH=$(echo $BRANCH_NAME | tr '/' '-' )
+        echo "FUNCTION_NAME=lambda-${SAFE_BRANCH}" >> $GITHUB_ENV
+        echo "Function name will be: lambda-${SAFE_BRANCH}"
+
+        TENANT_NAME=$(echo $BRANCH_NAME | cut -d'/' -f2)
+        TENANT_ENV_FILE="tenants/${TENANT_NAME}.env"
+        echo "TENANT_ENV_FILE=$TENANT_ENV_FILE" >> $GITHUB_ENV
+        echo "Using tenant env file: $TENANT_ENV_FILE"
+
+    # ✅ Export tenant keys into environment
+    - name: Load tenant environment
+      run: |
+        if [ -f "$TENANT_ENV_FILE" ]; then
+          export $(cat $TENANT_ENV_FILE | xargs)
+          echo "OPENAI_API_KEY=$OPENAI_API_KEY" >> $GITHUB_ENV
+          echo "GOOGLE_API_KEY=$GOOGLE_API_KEY" >> $GITHUB_ENV
+        else
+          echo "Tenant env file not found!"
+          exit 1
+        fi
+
+    - name: Build Lambda Layer from requirements.txt
+      run: |
+        mkdir -p python
+        pip install -r requirements.txt -t python
+        zip -r layer.zip python
+        aws lambda publish-layer-version \
+          --layer-name anomaly-requirements-layer \
+          --zip-file fileb://layer.zip \
+          --compatible-runtimes python3.10
+
+    - name: Package function code
+      run: |
+        mkdir -p build
+        cp main.py requirements.txt build/
+        cp -r src build/
+        if [ -d json_files ]; then cp -r json_files build/; fi
+        cd build && zip -r9 ../function_code.zip . && cd ..
+
+    - name: Deploy Lambda + API Gateway (HTTP Regional)
+      run: |
+        LAYER_ARN=$(aws lambda list-layer-versions --layer-name anomaly-requirements-layer --query 'LayerVersions[0].LayerVersionArn' --output text)
+        ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+        ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/service-role/anomaly-model-role-1it71d3a"
+
+        # ✅ Deploy Lambda (create or update)
+        if aws lambda get-function --function-name $FUNCTION_NAME 2>/dev/null; then
+          echo "Function exists, updating code and configuration..."
+          aws lambda update-function-code \
+            --function-name $FUNCTION_NAME \
+            --zip-file fileb://function_code.zip
+
+          echo "Waiting for code update to complete..."
+          until [ "$(aws lambda get-function --function-name $FUNCTION_NAME --query 'Configuration.LastUpdateStatus' --output text)" = "Successful" ]; do
+            echo "Still waiting..."
+            sleep 5
+          done
+
+          aws lambda update-function-configuration \
+            --function-name $FUNCTION_NAME \
+            --layers "$LAYER_ARN" \
+            --environment "Variables={FASTAPI_ROOT_PATH=/prod,OPENAI_API_KEY=$OPENAI_API_KEY,GOOGLE_API_KEY=$GOOGLE_API_KEY}"
+        else
+          echo "Function doesn't exist, creating new function..."
+          aws lambda create-function \
+            --function-name $FUNCTION_NAME \
+            --runtime python3.10 \
+            --role "$ROLE_ARN" \
+            --handler main.handler \
+            --zip-file fileb://function_code.zip \
+            --layers "$LAYER_ARN" \
+            --environment "Variables={FASTAPI_ROOT_PATH=/prod,OPENAI_API_KEY=$OPENAI_API_KEY,GOOGLE_API_KEY=$GOOGLE_API_KEY}"
+        fi
+
+        # ✅ Setup HTTP API Gateway (Regional)
+        API_NAME="${FUNCTION_NAME}-http-api"
+        API_ID=$(aws apigatewayv2 get-apis --query "Items[?Name=='$API_NAME'].ApiId" --output text)
+
+        if [ -z "$API_ID" ] || [ "$API_ID" == "None" ]; then
+          echo "Creating new HTTP API Gateway..."
+          API_ID=$(aws apigatewayv2 create-api \
+            --name "$API_NAME" \
+            --protocol-type HTTP \
+            --target arn:aws:lambda:${AWS_REGION}:${ACCOUNT_ID}:function:$FUNCTION_NAME \
+            --query 'ApiId' \
+            --output text)
+        else
+          echo "API Gateway already exists: $API_ID"
+        fi
+
+        # ✅ Add Lambda permission for API Gateway
+        aws lambda add-permission \
+          --function-name $FUNCTION_NAME \
+          --statement-id "httpapigateway-$FUNCTION_NAME" \
+          --action lambda:InvokeFunction \
+          --principal apigateway.amazonaws.com \
+          --source-arn "arn:aws:execute-api:${AWS_REGION}:${ACCOUNT_ID}:${API_ID}/*/*" || true
+
+        # ✅ Create prod stage
+        aws apigatewayv2 create-stage \
+          --api-id $API_ID \
+          --stage-name prod \
+          --auto-deploy || true
+
+        API_URL="https://${API_ID}.execute-api.${AWS_REGION}.amazonaws.com/prod/"
+        echo "🚀 API Gateway (HTTP, Regional) endpoint: $API_URL"

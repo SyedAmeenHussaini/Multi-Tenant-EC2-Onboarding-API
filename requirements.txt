@@ -1,0 +1,9 @@
+fastapi>=0.100.0
+uvicorn>=0.23.0
+pydantic>=2.0.0
+pygithub>=2.1.0
+boto3>=1.28.0
+paramiko>=3.0.0
+pynacl>=1.5.0
+requests>=2.31.0
+mangum>=0.17.0
